@@ -54,6 +54,12 @@ pub struct ServerConfig {
     pub rex_listen: Vec<String>,
     /// Allow Rex control on non-loopback TCP listeners.
     pub rex_allow_anonymous: bool,
+    /// Addresses for clients on other machines (`HOST:PORT`), admitted with
+    /// the remote token (`paths::remote_token`). A local server also reads
+    /// `NEX_REMOTE_LISTEN` and `remote.json`.
+    pub remote_listen: Vec<String>,
+    /// The remote token; `None`: `paths::remote_token`, made once and kept.
+    pub remote_token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -67,6 +73,8 @@ impl Default for ServerConfig {
             initial_session: true,
             rex_listen: Vec::new(),
             rex_allow_anonymous: false,
+            remote_listen: Vec::new(),
+            remote_token: None,
         }
     }
 }
@@ -260,6 +268,10 @@ pub struct State {
     /// floating pane hides or closes.
     last_tiled: HashMap<TabId, PaneId>,
     token: String,
+    /// What clients on other machines present: fixed by the config, else
+    /// read from `remote-token` at each hello, so `nexd remote reset-token`
+    /// refuses the old one at once. `None`: no remote listener.
+    remote_token: Option<RemoteToken>,
     stopping: bool,
     weak: Option<std::sync::Weak<Mutex<State>>>,
 }
@@ -1755,6 +1767,31 @@ pub fn start(mut config: ServerConfig) -> io::Result<ServerHandle> {
     }
     let rex_listen = config.rex_listen.clone();
     let rex_allow_anonymous = config.rex_allow_anonymous;
+    if config.remote_listen.is_empty() && config.publish_endpoint {
+        config.remote_listen = match std::env::var("NEX_REMOTE_LISTEN") {
+            Ok(value) => value.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+            Err(_) => paths::read_remote().listen,
+        };
+    }
+    // Another machine's clients: a listener each, failing alone (a
+    // Tailscale address not up yet must not keep the server from starting).
+    let mut remote_listeners = Vec::new();
+    for addr in &config.remote_listen {
+        match TcpListener::bind(addr) {
+            Ok(l) => remote_listeners.push(l),
+            Err(e) => log::warn!("remote listener {addr}: {e}"),
+        }
+    }
+    let remote_token = match (&config.remote_token, remote_listeners.is_empty()) {
+        (_, true) => None,
+        (Some(t), false) => Some(RemoteToken::Fixed(t.clone())),
+        (None, false) => {
+            // Made now when there is none yet, so `nexd remote` shows it.
+            paths::remote_token()?;
+            Some(RemoteToken::File)
+        }
+    };
+    let remote_addresses: Vec<String> = remote_listeners.iter().filter_map(|l| l.local_addr().ok()).map(|a| a.to_string()).collect();
     let listener = TcpListener::bind(&config.listen)?;
     let address = listener.local_addr()?.to_string();
     let token = config.token.clone().unwrap_or_else(random_token);
@@ -1790,6 +1827,7 @@ pub fn start(mut config: ServerConfig) -> io::Result<ServerHandle> {
         chosen_shell,
         last_tiled: HashMap::new(),
         token: token.clone(),
+        remote_token,
         stopping: false,
         weak: None,
     }));
@@ -1809,6 +1847,7 @@ pub fn start(mut config: ServerConfig) -> io::Result<ServerHandle> {
         pid: std::process::id(),
         version: VERSION.into(),
         rex_listeners: rex_endpoints.clone(),
+        remote_listeners: remote_addresses,
     };
     if publish {
         paths::write_endpoint(&endpoint)?;
@@ -1840,10 +1879,10 @@ pub fn start(mut config: ServerConfig) -> io::Result<ServerHandle> {
         })?;
     }
 
-    {
+    for (listener, remote) in std::iter::once((listener, false)).chain(remote_listeners.into_iter().map(|l| (l, true))) {
         let weak = Arc::downgrade(&state);
         let stop = stop.clone();
-        thread::Builder::new().name("nex-accept".into()).spawn(move || {
+        thread::Builder::new().name(if remote { "nex-accept-remote" } else { "nex-accept" }.into()).spawn(move || {
             for conn in listener.incoming() {
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -1851,7 +1890,7 @@ pub fn start(mut config: ServerConfig) -> io::Result<ServerHandle> {
                 let Ok(stream) = conn else { continue };
                 let Some(state) = weak.upgrade() else { break };
                 let _ = stream.set_nodelay(true);
-                thread::spawn(move || serve_client(state, stream));
+                thread::spawn(move || serve_client(state, stream, remote));
             }
         })?;
     }
@@ -1865,14 +1904,32 @@ pub fn start(mut config: ServerConfig) -> io::Result<ServerHandle> {
     })
 }
 
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     use rand::RngCore;
     let mut b = [0u8; 24];
     rand::rng().fill_bytes(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn serve_client(state: Arc<Mutex<State>>, stream: TcpStream) {
+/// Where the remote token comes from.
+enum RemoteToken {
+    Fixed(String),
+    File,
+}
+
+/// Whether two tokens are the same, in a time that doesn't say how much of
+/// one is right.
+fn same_token(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Serves one client; `remote`: it came through a listener for other
+/// machines and is admitted with the remote token only.
+fn serve_client(state: Arc<Mutex<State>>, stream: TcpStream, remote: bool) {
+    if remote {
+        // Someone who never says hello must not hold a thread for ever.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    }
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -1887,10 +1944,28 @@ fn serve_client(state: Arc<Mutex<State>>, stream: TcpStream) {
     };
     {
         let st = state.lock();
-        if token != st.token {
+        let admitted = if remote {
+            match &st.remote_token {
+                Some(RemoteToken::Fixed(t)) => same_token(&token, t),
+                Some(RemoteToken::File) => paths::read_remote_token().is_some_and(|t| same_token(&token, &t)),
+                None => false,
+            }
+        } else {
+            same_token(&token, &st.token)
+        };
+        if !admitted {
+            if remote {
+                log::warn!("refused a remote client: wrong token");
+                // Guessing tokens one connection after another goes slowly.
+                drop(st);
+                thread::sleep(Duration::from_secs(1));
+            }
             reject(&mut writer, "The server did not accept this client's token.");
             return;
         }
+    }
+    if remote {
+        let _ = reader.get_ref().set_read_timeout(None);
     }
     if protocol != PROTOCOL_VERSION && !LEGACY_PROTOCOLS.contains(&protocol) {
         reject(&mut writer, &format!("Protocol {protocol} is not supported; the server speaks {PROTOCOL_VERSION}."));

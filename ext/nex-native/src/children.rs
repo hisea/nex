@@ -3,7 +3,7 @@
 //! tells where its prompt is only with its integration set up.
 
 /// Whether the process `pid` has a child process.
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 pub fn has_children(pid: u32) -> bool {
     let mut found = [0 as libc::pid_t; 8];
     // SAFETY: the buffer and its size in bytes belong together.
@@ -25,6 +25,13 @@ pub fn has_children(pid: u32) -> bool {
 #[cfg(any(test, all(unix, not(target_vendor = "apple"))))]
 fn parent_in_stat(stat: &str) -> Option<u32> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// iOS only shows a server on another machine: its processes are not
+/// this system's to list.
+#[cfg(target_os = "ios")]
+pub fn has_children(_pid: u32) -> bool {
+    false
 }
 
 /// Whether the process `pid` has a child process.

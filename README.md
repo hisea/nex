@@ -52,6 +52,16 @@ A Rex window opens as a tab in Nex. Plugins that need the `rex` command, Rex's s
 
 To load a plugin of your own, put it in `~/.config/nex/plugins/<name>/init.lua` (on Windows, `%APPDATA%\nex\plugins\`) and turn it on in Settings ▸ Plugins. `~/.config/nex/init.lua` works too, as in Rex.
 
+## Remote access
+
+Clients on your other devices (such as a phone) can show this machine's sessions. Turn it on with this machine's address on a private network, such as its Tailscale address:
+
+```sh
+nexd remote enable 100.101.102.103:7878
+```
+
+It takes effect when the server starts again (`nexd --stop`; the programs in it end). `nexd remote` shows the address, the remote token and a `nex://connect?...` link that sets a client up. The connection is not encrypted: listen only on a private network, never on a public interface. `nexd remote reset-token` refuses the token given out so far, at once; `nexd remote disable` turns it off.
+
 ## Shortcuts
 
 | Action | macOS | Windows / Linux |

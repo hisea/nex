@@ -14,6 +14,75 @@ pub struct Endpoint {
     /// Rex control endpoints the server listens on, when enabled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rex_listeners: Vec<String>,
+    /// Where clients on other machines reach the server, when enabled
+    /// ([`RemoteConfig`]); they present the remote token instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_listeners: Vec<String>,
+}
+
+/// Access from other machines (`remote.json`): the addresses to listen on,
+/// such as this machine's Tailscale address. Off when empty. The traffic
+/// is not encrypted: listen only where the network is (Tailscale, a VPN).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteConfig {
+    #[serde(default)]
+    pub listen: Vec<String>,
+}
+
+pub fn remote_file() -> PathBuf {
+    home().join("remote.json")
+}
+
+pub fn read_remote() -> RemoteConfig {
+    std::fs::read_to_string(remote_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_remote(config: &RemoteConfig) -> std::io::Result<()> {
+    write_private(&remote_file(), &serde_json::to_vec_pretty(config).map_err(std::io::Error::other)?)
+}
+
+pub fn remote_token_file() -> PathBuf {
+    home().join("remote-token")
+}
+
+/// The token clients on other machines present: made once and kept, so a
+/// phone set up once keeps connecting after the server restarts.
+pub fn remote_token() -> std::io::Result<String> {
+    match read_remote_token() {
+        Some(t) => Ok(t),
+        None => reset_remote_token(),
+    }
+}
+
+/// The remote token kept, if there is a good one.
+pub fn read_remote_token() -> Option<String> {
+    let t = std::fs::read_to_string(remote_token_file()).ok()?;
+    let t = t.trim();
+    (t.len() >= 32).then(|| t.to_owned())
+}
+
+/// A new remote token: clients holding the old one are refused from the
+/// next connection on.
+pub fn reset_remote_token() -> std::io::Result<String> {
+    let token = crate::server::random_token();
+    write_private(&remote_token_file(), token.as_bytes())?;
+    Ok(token)
+}
+
+/// Writes a file only the user may read, in place at once.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(home())?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, path)
 }
 
 /// `NEX_HOME`, else the platform's local data directory, `rex-nsh`.

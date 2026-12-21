@@ -32,6 +32,8 @@ pub struct Connection {
     /// older server still running (6: no cell size, 5: no hidden panes, 4:
     /// no floating panes either).
     pub protocol: u32,
+    /// The socket, to end the connection from this side ([`Self::close`]).
+    stream: Arc<TcpStream>,
 }
 
 impl Connection {
@@ -56,6 +58,21 @@ impl Connection {
         hello.and_then(|hello| hello.run(sink))
     }
 
+    /// Says hello to the server at `address` and leaves: what it is, or why
+    /// it refused (a wrong token, nothing listening). For a client choosing
+    /// among servers on other machines.
+    pub fn probe(address: &str, token: &str, client_name: &str) -> io::Result<ServerInfo> {
+        let conn = Self::connect(address, token, client_name, |_| {})?;
+        let info = conn.info.clone();
+        conn.close();
+        Ok(info)
+    }
+
+    /// Ends the connection: the sink then gets [`ClientEvent::Closed`].
+    pub fn close(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
     fn connect_with(address: &str, token: &str, client_name: &str, protocol: u32) -> io::Result<Hello> {
         let addr = address
             .to_socket_addrs()?
@@ -63,6 +80,9 @@ impl Connection {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?;
         let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
         stream.set_nodelay(true)?;
+        // A server on another machine may be slow, or not a Rex server at
+        // all: the welcome must come in time.
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut writer = BufWriter::new(stream.try_clone()?);
         let mut reader = BufReader::with_capacity(256 * 1024, stream);
         write_frame(
@@ -76,6 +96,7 @@ impl Connection {
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "the server did not welcome this client")),
         };
+        reader.get_ref().set_read_timeout(None)?;
         Ok(Hello { writer, reader, client_id, info, address: address.into(), protocol })
     }
 }
@@ -94,6 +115,7 @@ impl Hello {
     fn run(self, sink: impl Fn(ClientEvent) + Send + 'static) -> io::Result<Connection> {
         let Hello { mut writer, mut reader, client_id, info, address, protocol } = self;
         let legacy = protocol < MODEL_PROTOCOL;
+        let stream = Arc::new(reader.get_ref().try_clone()?);
         let (tx, rx) = channel::<ClientMsg>();
         thread::Builder::new().name("nex-client-out".into()).spawn(move || {
             while let Ok(msg) = rx.recv() {
@@ -122,7 +144,7 @@ impl Hello {
                 }
             }
         })?;
-        Ok(Connection { tx, next_id: Arc::new(AtomicU64::new(1)), client_id, info, address, protocol })
+        Ok(Connection { tx, next_id: Arc::new(AtomicU64::new(1)), client_id, info, address, protocol, stream })
     }
 }
 
@@ -150,6 +172,8 @@ pub enum Origin {
     /// A server inside this process, for when no `nexd` is available; it
     /// ends with the process.
     Embedded,
+    /// A server on another machine, at an address the client was given.
+    Remote,
 }
 
 /// Where a `nexd` binary may be: `NEX_SERVER_BIN`, beside this program,

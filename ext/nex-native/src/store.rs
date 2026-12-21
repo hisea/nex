@@ -34,7 +34,8 @@ pub struct Status {
     /// `idle`, `connecting`, `connected`, `disconnected`.
     pub state: String,
     pub message: Option<String>,
-    /// `running` (found), `spawned` (started `nexd`), `embedded`.
+    /// `running` (found), `spawned` (started `nexd`), `embedded`, `remote`
+    /// (another machine's, chosen with `connect_to`).
     pub origin: Option<String>,
     pub address: Option<String>,
     pub client_id: Option<u64>,
@@ -127,11 +128,21 @@ pub struct Store {
     frame_pending: Cell<bool>,
     owner: Owner,
     generation: Cell<u32>,
+    /// The server on another machine to show (`address`, `token`, the name
+    /// this client gives), chosen with [`Store::connect_to`]; `None`: this
+    /// machine's own.
+    target: RefCell<Option<(String, String, Option<String>)>>,
+    /// Bumped when the target changes: events and retries of a connection
+    /// made for an earlier one are dropped.
+    epoch: Cell<u64>,
 }
 
 thread_local! {
     static STORE: RefCell<Option<Rc<Store>>> = const { RefCell::new(None) };
 }
+
+/// How this client introduces itself to servers.
+const CLIENT_NAME: &str = if cfg!(target_os = "ios") { "Nex for iOS" } else { "Nex" };
 
 /// The store, made on first use (in the reactive runtime).
 pub fn store() -> Rc<Store> {
@@ -153,6 +164,8 @@ pub fn store() -> Rc<Store> {
             frame_pending: Cell::new(false),
             owner,
             generation: Cell::new(0),
+            target: RefCell::new(None),
+            epoch: Cell::new(0),
         })
     });
     STORE.with_borrow_mut(|slot| *slot = Some(s.clone()));
@@ -311,27 +324,80 @@ impl Store {
         });
     }
 
-    /// Connects to the local server, starting one when none runs. Resolves
-    /// once connected or failed; later drops reconnect on their own.
+    /// Shows the server at `address` (another machine's) from now on: the
+    /// connection to the one shown so far ends, and its panes with it.
+    pub async fn connect_to(self: &Rc<Self>, address: String, token: String, client_name: Option<String>) {
+        self.leave();
+        *self.target.borrow_mut() = Some((address, token, client_name));
+        self.connect().await;
+    }
+
+    /// Ends the connection and stops retrying it; nothing is shown until
+    /// the next [`Store::connect_to`] or [`Store::connect`].
+    pub fn disconnect(self: &Rc<Self>) {
+        self.leave();
+        *self.target.borrow_mut() = None;
+        self.status.set(Status { state: "idle".into(), ..Status::default() });
+    }
+
+    fn leave(&self) {
+        self.epoch.set(self.epoch.get() + 1);
+        if let Some(conn) = self.conn.borrow_mut().take() {
+            conn.close();
+        }
+        for (_, tx) in self.replies.borrow_mut().drain() {
+            let _ = tx.send(Reply::Error("The connection to the server closed.".into()));
+        }
+        for t in self.terms.borrow().values() {
+            t.attached.set(false);
+        }
+        *self.raw.borrow_mut() = Model::default();
+        self.model.set(JsonValue::Null);
+        self.status.update(|s| s.state = "idle".into());
+    }
+
+    /// Connects to the server chosen with [`Store::connect_to`], else the
+    /// local one, starting it when none runs. Resolves once connected or
+    /// failed; later drops reconnect on their own.
     pub async fn connect(self: &Rc<Self>) {
         if self.connected() || self.status.with_untracked(|s| s.state == "connecting") {
             return;
         }
+        let target = self.target.borrow().clone();
+        if target.is_none() && cfg!(target_os = "ios") {
+            self.status.update(|s| {
+                s.state = "disconnected".into();
+                s.message = Some("No server chosen.".into());
+            });
+            return;
+        }
+        let epoch = self.epoch.get();
         self.status.update(|s| {
             s.state = "connecting".into();
             s.message = None;
         });
         let (tx, mut rx) = mpsc::unbounded::<ClientEvent>();
         let result = blocking(move || -> Result<(Connection, Origin), String> {
-            let (ep, origin) = client::ensure_local_server().map_err(|e| e.to_string())?;
+            let ((address, token, name), origin) = match target {
+                Some(target) => (target, Origin::Remote),
+                None => client::ensure_local_server().map(|(ep, o)| ((ep.address, ep.token, None), o)).map_err(|e| e.to_string())?,
+            };
+            let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| CLIENT_NAME.to_owned());
             let tx2 = tx.clone();
-            let conn = Connection::connect(&ep.address, &ep.token, "Nex", move |ev| {
+            let conn = Connection::connect(&address, &token, &name, move |ev| {
                 let _ = tx2.unbounded_send(ev);
             })
             .map_err(|e| e.to_string())?;
             Ok((conn, origin))
         })
         .await;
+        if self.epoch.get() != epoch {
+            // Another server was chosen meanwhile.
+            if let Ok(Ok((conn, _))) = &result {
+                conn.close();
+            }
+            return;
+        }
         let (conn, origin) = match result.map_err(|e| e.to_string()).and_then(|r| r) {
             Ok(c) => c,
             Err(e) => {
@@ -353,6 +419,7 @@ impl Store {
                     Origin::Running => "running",
                     Origin::Spawned => "spawned",
                     Origin::Embedded => "embedded",
+                    Origin::Remote => "remote",
                 }
                 .into(),
             ),
@@ -377,9 +444,15 @@ impl Store {
         self.owner.run(|| {
             spawn(async move {
                 while let Some(ev) = rx.next().await {
+                    if me.epoch.get() != epoch {
+                        return;
+                    }
                     me.handle(ev);
                     // Take what else arrived before yielding.
                     while let Ok(Some(ev)) = rx.try_recv().map(Some) {
+                        if me.epoch.get() != epoch {
+                            return;
+                        }
                         me.handle(ev);
                     }
                 }
@@ -389,9 +462,13 @@ impl Store {
 
     fn schedule_reconnect(self: &Rc<Self>) {
         let me = self.clone();
+        let epoch = self.epoch.get();
         self.owner.run(|| {
             spawn(async move {
                 timer(std::time::Duration::from_secs(2)).await;
+                if me.epoch.get() != epoch {
+                    return;
+                }
                 me.connect().await;
             });
         });

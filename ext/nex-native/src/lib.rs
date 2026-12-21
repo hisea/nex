@@ -18,6 +18,10 @@ mod launch;
 mod omarchy;
 mod paint;
 mod rows;
+#[cfg(not(target_os = "ios"))]
+mod plugins;
+#[cfg(target_os = "ios")]
+#[path = "plugins_off.rs"]
 mod plugins;
 mod stats;
 mod store;
@@ -63,6 +67,32 @@ impl Nex {
     pub async fn connect() {
         let s = store::store();
         s.connect().await;
+    }
+
+    /// Shows the server at `address` (`host:port`, another machine's, with
+    /// its remote `token`, `nexd remote` prints both) instead of the one
+    /// shown so far, introducing this client as `client_name` (default
+    /// "Nex"). Resolves once connected or failed; a dropped connection
+    /// reconnects by itself.
+    pub async fn connect_to(address: String, token: String, client_name: Option<String>) {
+        let s = store::store();
+        s.connect_to(address, token, client_name).await;
+    }
+
+    /// Ends the connection and stops retrying it.
+    pub async fn disconnect() {
+        store::store().disconnect();
+    }
+
+    /// Says hello to the server at `address` and leaves: resolves with its
+    /// `{ name, version, ... }`, or rejects with why it could not (nothing
+    /// listening, a wrong token).
+    pub async fn probe(address: String, token: String) -> Result<JsonValue, String> {
+        let info = blocking(move || nex_core::client::Connection::probe(&address, &token, "Nex probe"))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::to_value(info).unwrap_or(JsonValue::Null))
     }
 
     /// The server's model: sessions, their tabs and layouts, and panes

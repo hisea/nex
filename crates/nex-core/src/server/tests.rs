@@ -620,3 +620,28 @@ fn launch_name_keeps_a_symlink_name() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(name.as_deref(), Some("claude"));
 }
+
+#[test]
+fn remote_clients_need_the_remote_token() {
+    let h = start(ServerConfig {
+        publish_endpoint: false,
+        initial_session: false,
+        token: Some("t".into()),
+        remote_listen: vec!["127.0.0.1:0".into()],
+        remote_token: Some("r".repeat(48)),
+        shell: Some(shell_echo("ready")),
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let remote = h.endpoint.remote_listeners.first().cloned().expect("a remote listener");
+    assert_ne!(remote, h.address());
+    // The local token stays local; the remote one only opens the remote door.
+    assert!(Connection::connect(&remote, "t", "phone", |_| {}).is_err());
+    assert!(Connection::connect(h.address(), &"r".repeat(48), "x", |_| {}).is_err());
+    let info = Connection::probe(&remote, &"r".repeat(48), "phone").unwrap();
+    assert_eq!(info.version, VERSION);
+    // A client closing its connection leaves the server serving others.
+    let (conn, _rx) = connect(&h);
+    conn.close();
+    assert!(Connection::probe(h.address(), "t", "again").is_ok());
+}

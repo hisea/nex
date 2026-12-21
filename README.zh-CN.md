@@ -42,6 +42,16 @@ irm https://huacnlee.github.io/nex/install.ps1 | iex
 - **主题**，内置兼容 Rex `SuperDesignTokens` 格式的主题与主题编辑器，也支持导入 Rex、Ghostty 与 iTerm2 主题。
 - **内置 Ghostty 的终端引擎。**
 
+## 远程访问
+
+你的其他设备（比如手机）上的客户端可以显示这台机器上的会话。用这台机器在私有网络上的地址打开它，比如 Tailscale 地址：
+
+```sh
+nexd remote enable 100.101.102.103:7878
+```
+
+服务端重启后生效（`nexd --stop`，里面的程序会结束）。`nexd remote` 会显示地址、远程 token 和一个 `nex://connect?...` 链接，用来设置客户端。连接没有加密：只在私有网络上监听，不要监听公网地址。`nexd remote reset-token` 会让之前给出的 token 立即失效，`nexd remote disable` 关闭远程访问。
+
 ## 快捷键
 
 | 操作 | macOS | Windows / Linux |

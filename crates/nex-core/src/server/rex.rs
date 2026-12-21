@@ -238,14 +238,14 @@ fn same_user(stream: &std::os::unix::net::UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let fd = stream.as_raw_fd();
     let my_uid = unsafe { libc::geteuid() };
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         let mut uid: libc::uid_t = 0;
         let mut gid: libc::gid_t = 0;
         let ok = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } == 0;
         ok && uid == my_uid
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
