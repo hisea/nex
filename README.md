@@ -52,6 +52,22 @@ A Rex window opens as a tab in Nex. Plugins that need the `rex` command, Rex's s
 
 To load a plugin of your own, put it in `~/.config/nex/plugins/<name>/init.lua` (on Windows, `%APPDATA%\nex\plugins\`) and turn it on in Settings ▸ Plugins. `~/.config/nex/init.lua` works too, as in Rex.
 
+## Agents working together
+
+Every Nex pane has a `rex` command on its PATH that works like Rex's, with no Rex installed: a coding agent in one pane
+can open another pane, start an agent in it, give it a task, and read its answer.
+
+```sh
+B=$(rex run --split right --focus=false -- claude)
+rex send --submit -b "$B" 'Review the diff in this repo and list the bugs you find.'
+rex capture -b "$B" --trim
+```
+
+It also has `ls`, `whoami`, `block ls`, `send-key`, `wait` and `new`; `rex --help` lists them. Settings ▸ Plugins ▸
+Coding Agents installs a skill and a session hook that teach Claude Code, Codex, OpenCode and Pi to use it (`rex skill
+setup` does the same from a terminal). The command reaches Nex's server through a socket only you can open,
+`rex.sock` in Nex's data folder (macOS and Linux).
+
 ## Shortcuts
 
 | Action | macOS | Windows / Linux |

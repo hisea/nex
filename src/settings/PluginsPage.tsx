@@ -3,6 +3,7 @@
 // Nothing here needs a terminal or init.lua (which still works, as in Rex).
 
 import { cleanup, computed, effect, openUrl, signal, untracked, View } from "nsh";
+import { agentsInstalled, setAgentIntegration } from "../state/agents";
 import { pluginCommands } from "../state/commands";
 import { catalog, catalogPlugin, loadRegistry, type CatalogPlugin, type PluginField } from "../state/plugin-catalog";
 import {
@@ -70,6 +71,17 @@ export function PluginsPage() {
   };
   return (
     <View testID="page-plugins">
+      <Section title="Coding Agents" footnote="Teach Claude Code, Codex, OpenCode and Pi how to use rex.">
+        <Card>
+          <Row
+            testID="agent-integration"
+            first
+            label="Integrate with available agents"
+            description="Installs a rex skill and session hooks for supported agents."
+            control={<Switch label="Integrate with available agents" checked={agentsInstalled()} onChange={(v) => setAgentIntegration(v)} />}
+          />
+        </Card>
+      </Section>
       {installed().length ? (
         <Section title="Installed">
           <Card>

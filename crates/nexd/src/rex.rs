@@ -1,6 +1,9 @@
-//! `nexd rex …`: Nex's `rex` command, for Rex plugins' programs. Nex puts it
-//! first on the PATH of its panes and of the programs plugins run, and
-//! nowhere else. It sends what it is asked to the app's plugins.
+//! `nexd rex …`: Nex's `rex` command. Nex puts it first on the PATH of its
+//! panes and of the programs plugins run, and nowhere else.
+//!
+//! The commands agents use (`run`, `send`, `capture`, `wait`, `ls`, …) talk
+//! to the session server: see agent.rs. The ones below, for Rex plugins'
+//! programs, go to the app's plugins.
 //!
 //! ```text
 //! rex do <action> [key=value …]     run an action, print what it returns
@@ -11,12 +14,10 @@
 //! rex block inspect [BLOCK] [--json]
 //! rex block call [-s S] [-b BLOCK] <process|pwd>
 //! rex config check | reload
-//! rex capture [-s S] [-b BLOCK] [--trim]
 //! rex api call [-s S] <method> [JSON]
 //! rex split [-s S] [-b BLOCK] [--split left|right|up|down] [--focus=false]
 //!           [--ratio N] [--label L] [-c DIR] [--json] [-- CMD …]
 //! rex focus [-s S] <BLOCK>
-//! rex send [-s S] -b BLOCK <TEXT …>
 //! ```
 
 use nex_core::rexid::ids_as_text;
@@ -40,7 +41,7 @@ type Fail = (String, i32);
 fn usage<T>(what: &str) -> Result<T, Fail> {
     Err((
         format!(
-            "{what}\nNex's rex runs: do, window new, split, focus, send, capture, api call, block close|inspect|call, config check|reload"
+            "{what}\nRun `rex --help` for the commands Nex's rex runs."
         ),
         2,
     ))
@@ -59,14 +60,44 @@ pub enum Print {
     /// The value as JSON (nothing for null) with ids as text, as Rex
     /// answers (`"block_id": "7"`): programs written for Rex read them so.
     Api,
-    /// The value as it is, for text (`rex capture`).
-    Text,
     /// `path: …` and whether init.lua exists.
     ConfigCheck,
     Nothing,
 }
 
+/// Global options: `-S SERVER`, `--json` before the command, and ones Nex
+/// has nothing to do with (`--autostart`, `-C`, `--timeout`, `--color`,
+/// `-v`). The rest is the command line.
+fn globals(args: &[String]) -> (Option<String>, bool, Vec<String>) {
+    let mut server = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-S" | "--server" => {
+                i += 1;
+                server = args.get(i).cloned();
+            }
+            "-C" | "--client" | "--timeout" | "--color" => i += 1,
+            "--json" => json = true,
+            "-v" | "-vv" | "--verbose" => {}
+            _ if a.starts_with("--autostart") || a.starts_with("--timeout=") || a.starts_with("--color=") => {}
+            _ if a.starts_with("--server=") => server = Some(a["--server=".len()..].to_owned()),
+            _ => break,
+        }
+        i += 1;
+    }
+    (server, json, args[i.min(args.len())..].to_vec())
+}
+
 fn run(args: Vec<String>) -> Result<(), Fail> {
+    let (server, json, words) = globals(&args);
+    if words.is_empty() || crate::agent::handles(&words) {
+        let words = if words.is_empty() { vec!["help".to_owned()] } else { words };
+        let code = crate::agent::run(&words, server, json)?;
+        std::process::exit(code);
+    }
     let ask = parse(&args, std::env::var("REX_BLOCK").ok().as_deref(), &|p| {
         std::fs::read_to_string(p).ok()
     })?;
@@ -79,13 +110,6 @@ fn run(args: Vec<String>) -> Result<(), Fail> {
                 "{}",
                 serde_json::to_string_pretty(&ids_as_text(answer)).unwrap_or_default()
             );
-        }
-        Print::Text => {
-            let text = answer.as_str().unwrap_or_default();
-            print!("{text}");
-            if !text.is_empty() && !text.ends_with('\n') {
-                println!();
-            }
         }
         Print::ConfigCheck => {
             println!("path: {}", answer["path"].as_str().unwrap_or(""));
@@ -292,29 +316,6 @@ pub fn parse(
                 print: Print::Api,
             })
         }
-        ["capture", more @ ..] => {
-            let mut target = block;
-            let mut trim = false;
-            let mut j = 0;
-            while j < more.len() {
-                if let Some(v) = option_value(more, &mut j, &["-b", "--block"]) {
-                    target = v;
-                } else if option_value(more, &mut j, &["-s", "--session"]).is_some() {
-                } else if more[j] == "--trim" {
-                    trim = true;
-                } else if !more[j].starts_with('-') {
-                    target = Some(more[j]);
-                }
-                j += 1;
-            }
-            let Some(target) = target else {
-                return usage("rex capture [-b BLOCK] (no REX_BLOCK here)");
-            };
-            Ok(Ask {
-                request: json!({ "host": "block_text", "params": { "block_id": block_json(Some(target)), "trim": trim } }),
-                print: Print::Text,
-            })
-        }
         ["api", "call", more @ ..] => {
             let mut scope = None;
             let mut method = None;
@@ -372,32 +373,6 @@ pub fn parse(
             };
             Ok(Ask {
                 request: json!({ "host": "focus_block", "params": { "block_id": block_json(Some(target)) } }),
-                print: Print::Nothing,
-            })
-        }
-        ["send", more @ ..] => {
-            let mut target = block;
-            let mut text: Vec<&str> = Vec::new();
-            let mut j = 0;
-            while j < more.len() {
-                if !text.is_empty() {
-                    text.push(more[j]);
-                } else if let Some(v) = option_value(more, &mut j, &["-b", "--block"]) {
-                    target = v;
-                } else if option_value(more, &mut j, &["-s", "--session"]).is_some() {
-                } else if more[j] == "--" {
-                    text.extend(more[j + 1..].iter().copied());
-                    break;
-                } else {
-                    text.push(more[j]);
-                }
-                j += 1;
-            }
-            let Some(target) = target else {
-                return usage("rex send -b BLOCK <TEXT>");
-            };
-            Ok(Ask {
-                request: json!({ "host": "send_text", "params": { "block_id": block_json(Some(target)), "text": text.join(" ") } }),
                 print: Print::Nothing,
             })
         }
@@ -685,21 +660,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_reads_a_pane_as_text() {
-        let a = p("capture -s 1 -b 5 --trim", Some("9")).unwrap();
-        assert_eq!(a.print, Print::Text);
-        assert_eq!(
-            a.request,
-            json!({ "host": "block_text", "params": { "block_id": 5, "trim": true } })
-        );
-        assert_eq!(
-            p("capture", Some("9")).unwrap().request["params"],
-            json!({ "block_id": 9, "trim": false })
-        );
-        assert_eq!(p("capture", None).unwrap_err().1, 2);
-    }
-
-    #[test]
     fn api_call_passes_the_method_and_its_json() {
         let args: Vec<String> = ["api", "call", "-s", "7", "block.method", r#"{"block_id":"7","method":"process"}"#]
             .map(str::to_owned)
@@ -755,24 +715,13 @@ mod tests {
     }
 
     #[test]
-    fn focus_and_send_name_a_block() {
+    fn focus_names_a_block() {
         assert_eq!(
             p("focus -s 1 6", None).unwrap().request,
             json!({ "host": "focus_block", "params": { "block_id": 6 } })
         );
         assert_eq!(p("focus", Some("3")).unwrap().request["params"]["block_id"], 3);
         assert_eq!(p("focus", None).unwrap_err().1, 2);
-        let a = p("send -b 8 @src/main.rs ", None).unwrap();
-        assert_eq!(
-            a.request,
-            json!({ "host": "send_text", "params": { "block_id": 8, "text": "@src/main.rs" } })
-        );
-        let args: Vec<String> = ["send", "-b", "8", "-s", "1", "@a b.rs "].map(str::to_owned).to_vec();
-        assert_eq!(
-            parse(&args, None, &|_| None).unwrap().request["params"]["text"],
-            "@a b.rs "
-        );
-        assert_eq!(p("send hi", None).unwrap_err().1, 2);
     }
 
     #[test]

@@ -757,3 +757,65 @@ fn rex_wire_helpers() {
     assert_eq!(parse_id("session", "session:00000000-0000-4000-8000-00000000000z"), None);
     assert_eq!(base64_encode(b"Man"), "TWFu");
 }
+
+#[test]
+fn paste_marks_only_programs_that_ask() {
+    assert_eq!(paste_bytes("make\n", false, true), b"make\r".to_vec());
+    assert_eq!(paste_bytes("a\nb", true, true), b"\x1b[200~a\rb\x1b[201~\r".to_vec());
+    // A paste mark in the text can't end the paste early.
+    assert_eq!(paste_bytes("x\x1b[201~y", true, false), b"\x1b[200~xy\x1b[201~".to_vec());
+}
+
+/// `rex send --submit`, `rex run --keep-open` and `rex wait`: a paste goes
+/// in bracketed when the program asked for it, a kept block stays after its
+/// program ends, and both kinds report the exit code.
+#[cfg(unix)]
+#[test]
+fn rex_paste_keep_open_and_exit_status() {
+    let h = test_server(vec!["127.0.0.1:0".into()]);
+    let mut rex = Ws::connect(&h.rex_endpoints[0]);
+    let created = rex.req(
+        "session.create",
+        json!({ "label": "p", "initial_windows": [{ "layout": { "block": { "options": {
+            "command": shell_command("printf 'ready\\033[?2004h\\n'; stty -echo; cat -v")
+        } } } }] }),
+    );
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let bid = created["initial_windows"][0]["block_ids"][0].as_str().unwrap().to_owned();
+    rex.req("session.attach", json!({ "session_id": sid }));
+    wait_for_format(&mut rex, &sid, &bid, "ready");
+    let pasted = rex.req(
+        "block.method",
+        json!({ "session_id": sid, "block_id": bid, "method": "paste", "args": { "text": "hi\n", "submit": true } }),
+    );
+    assert_eq!(pasted["bracketed"], true);
+    wait_for_format(&mut rex, &sid, &bid, "^[[200~hi^[[201~");
+    assert_eq!(rex.req("nex.block_status", json!({ "block_id": bid }))["state"], "running");
+
+    let kept = rex.req(
+        "session.new_window",
+        json!({ "session_id": sid, "layout": { "block": { "options": {
+            "command": shell_command("echo bye; exit 4"), "keep_open": true
+        } } } }),
+    );
+    let kept = kept["block_ids"][0].as_str().unwrap().to_owned();
+    let gone = rex.req(
+        "session.new_window",
+        json!({ "session_id": sid, "layout": { "block": { "options": { "command": shell_command("exit 5") } } } }),
+    );
+    let gone = gone["block_ids"][0].as_str().unwrap().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = |rex: &mut Ws, b: &str| rex.req("nex.block_status", json!({ "block_id": b }));
+    while (status(&mut rex, &kept)["state"] != "exited" || status(&mut rex, &gone)["state"] != "exited") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let k = status(&mut rex, &kept);
+    assert_eq!((k["state"].as_str(), k["exit_code"].as_i64()), (Some("exited"), Some(4)));
+    assert_eq!(k["session_id"], sid.as_str());
+    wait_for_format(&mut rex, &sid, &kept, "bye");
+    let g = status(&mut rex, &gone);
+    assert_eq!((g["state"].as_str(), g["exit_code"].as_i64()), (Some("exited"), Some(5)));
+    assert!(g.get("session_id").is_none(), "a block that closed is in no session: {g}");
+    let unknown = status(&mut rex, &id_of("block", 999));
+    assert_eq!(unknown["state"], "unknown");
+}

@@ -17,7 +17,9 @@ use nex_core::paths;
 use nex_core::proto::Request;
 use nex_core::server::{self, ServerConfig};
 
+mod agent;
 mod rex;
+mod rexwire;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -1076,6 +1076,39 @@ fn handle_locked(
     let obj = payload.as_object();
     match method {
         "server.status" => Ok((server_status(rt, st), None)),
+        // Nex's own: whether a block's program runs, ended (with its exit
+        // code, kept a while after its pane closed) or is unknown, and
+        // where it is. `rex wait` and `rex whoami` use it.
+        "nex.block_status" => {
+            let bid = parse_required_id(payload.get("block_id"), "block")?;
+            let place = st.sessions.iter().find_map(|s| {
+                s.tabs
+                    .iter()
+                    .find(|t| t.holds(bid))
+                    .map(|t| (s.id, Some(t.id)))
+                    .or_else(|| s.hidden.contains(&bid).then_some((s.id, None)))
+            });
+            let mut value = json!({ "block_id": id_of("block", bid) });
+            if let Some((sid, tid)) = place {
+                value["session_id"] = json!(id_of("session", sid));
+                if let Some(tid) = tid {
+                    value["window_id"] = json!(id_of("window", tid));
+                }
+            }
+            match (st.panes.get(&bid), st.exit_code(bid)) {
+                (Some(p), _) if p.info.exited.is_none() => value["state"] = json!("running"),
+                (_, Some(code)) => {
+                    value["state"] = json!("exited");
+                    value["exit_code"] = json!(code);
+                }
+                (Some(p), None) => {
+                    value["state"] = json!("exited");
+                    value["exit_code"] = json!(p.info.exited);
+                }
+                (None, None) => value["state"] = json!("unknown"),
+            }
+            Ok((value, None))
+        }
         "server.version" => Ok((
             json!({
                 "rex_version": super::VERSION,
@@ -1492,6 +1525,14 @@ struct NewBlock {
     command: Option<Vec<String>>,
     cwd: Option<String>,
     label: Option<String>,
+    /// Stay open after the program ends (`rex run --keep-open`).
+    keep_open: bool,
+}
+
+fn set_keep_open(st: &mut State, pane: PaneId, keep_open: bool) {
+    if keep_open && let Some(p) = st.panes.get_mut(&pane) {
+        p.keep_open = true;
+    }
 }
 
 fn parse_block(layout: &Value) -> Result<NewBlock, RexError> {
@@ -1513,7 +1554,8 @@ fn parse_block(layout: &Value) -> Result<NewBlock, RexError> {
         .filter(|items| !items.is_empty());
     let cwd = options.get("cwd").and_then(Value::as_str).map(str::to_owned);
     let label = block.get("label").and_then(Value::as_str).map(str::to_owned);
-    Ok(NewBlock { command, cwd, label })
+    let keep_open = options.get("keep_open").and_then(Value::as_bool).unwrap_or(false);
+    Ok(NewBlock { command, cwd, label, keep_open })
 }
 
 fn create_session(
@@ -1541,8 +1583,10 @@ fn create_session(
         None => None,
     };
     let (sid, first_tid, first_pane) = if let Some(block) = first_block {
-        let (cwd, command) = (block.cwd, block.command);
-        st.create_session(label, cwd, command).map_err(map_state_error)?
+        let (cwd, command, keep_open) = (block.cwd, block.command, block.keep_open);
+        let created = st.create_session(label, cwd, command).map_err(map_state_error)?;
+        set_keep_open(st, created.2, keep_open);
+        created
     } else {
         st.create_session(label, None, None).map_err(map_state_error)?
     };
@@ -1572,6 +1616,7 @@ fn create_session(
                 _ => Err(internal("new tab failed")),
             };
         };
+        set_keep_open(st, pane, block.keep_open);
         if let Some(name) = label {
             let _ = st.handle(0, Request::RenamePane { pane, name: Some(name) });
         }
@@ -1611,6 +1656,7 @@ fn new_window(
             _ => Err(internal("new tab failed")),
         };
     };
+    set_keep_open(st, pane, block.keep_open);
     if let Some(name) = label {
         let _ = st.handle(0, Request::RenamePane { pane, name: Some(name) });
     }
@@ -1701,6 +1747,7 @@ fn new_split(
         .unwrap_or(1.0);
     let cwd = block.cwd.or_else(|| st.pane_cwd(anchor));
     let new_pane = st.spawn_pane(cwd, block.command).map_err(bad_request)?;
+    set_keep_open(st, new_pane, block.keep_open);
     let previous_focus;
     {
         let tab = &mut st.sessions[si].tabs[ti];
@@ -1901,6 +1948,26 @@ fn block_api() -> Value {
     })
 }
 
+/// What `paste` writes: the text with line ends as Return, inside
+/// bracketed-paste marks when the program wants them (and with any marks in
+/// the text taken out, so it cannot end the paste early), then Return.
+fn paste_bytes(text: &str, bracketed: bool, submit: bool) -> Vec<u8> {
+    let text = if submit { text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(text) } else { text };
+    let body = text.replace("\r\n", "\r").replace('\n', "\r");
+    let mut out = Vec::with_capacity(body.len() + 16);
+    if bracketed && !body.is_empty() {
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(body.replace("\x1b[200~", "").replace("\x1b[201~", "").as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+    } else {
+        out.extend_from_slice(body.as_bytes());
+    }
+    if submit {
+        out.push(b'\r');
+    }
+    out
+}
+
 fn handle_block_method(rt: &Arc<Runtime>, conn: &Arc<Conn>, payload: Value) -> Result<Value, RexError> {
     let _ = conn;
     let obj = payload.as_object();
@@ -1967,6 +2034,25 @@ fn handle_block_method(rt: &Arc<Runtime>, conn: &Arc<Conn>, payload: Value) -> R
     if matches!(method, "set_theme" | "com.superlogical.terminal.set_theme") {
         return Ok(json!({}));
     }
+    if matches!(method, "paste" | "com.superlogical.terminal.paste") {
+        // Text as a paste (bracketed when the program asked for it), then
+        // Enter with `submit`, in one write so nothing lands between them:
+        // `rex send --submit`.
+        let text = args.get("text").and_then(Value::as_str).ok_or_else(|| bad_request("text is required"))?;
+        let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+        let (emu, input) = {
+            let pane = st.panes.get(&bid).ok_or_else(|| not_found("block not found"))?;
+            (pane.emu.clone(), pane.input.clone())
+        };
+        drop(st);
+        let (tx, rx) = channel();
+        let bracketed = emu.send(EmuCmd::BracketedPaste { reply: tx }).is_ok()
+            && rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
+        let bytes = paste_bytes(text, bracketed, submit);
+        let len = bytes.len();
+        let _ = input.send(bytes);
+        return Ok(json!({ "bytes_written": len, "bracketed": bracketed }));
+    }
     let pane = st.panes.get(&bid).ok_or_else(|| not_found("block not found"))?;
     match method {
         "write" | "com.superlogical.terminal.write" => {
@@ -1988,12 +2074,21 @@ fn handle_block_method(rt: &Arc<Runtime>, conn: &Arc<Conn>, payload: Value) -> R
         "title" | "com.superlogical.terminal.title" => Ok(json!({ "title": pane.info.title })),
         "pwd" | "com.superlogical.terminal.pwd" => Ok(json!({ "pwd": pane.info.cwd })),
         "size" | "com.superlogical.terminal.size" => Ok(json!({ "cols": pane.info.cols, "rows": pane.info.rows })),
-        "process" | "com.superlogical.terminal.process" => Ok(json!({
-            "pid": pane.info.pid,
-            "program": pane.info.program,
-            "exited": pane.info.exited,
-            "foreground": pane.info.program,
-        })),
+        "process" | "com.superlogical.terminal.process" => {
+            // What runs in the foreground now: the model refreshes it only
+            // while an app is attached.
+            let program = if pane.info.exited.is_none() {
+                super::foreground_program(pane.master.as_ref()).unwrap_or_else(|| pane.info.program.clone())
+            } else {
+                pane.info.program.clone()
+            };
+            Ok(json!({
+                "pid": pane.info.pid,
+                "program": program,
+                "exited": pane.info.exited,
+                "foreground": program,
+            }))
+        }
         "program_status" | "com.superlogical.terminal.program_status" => Ok(json!({ "records": [] })),
         "ports" | "com.superlogical.terminal.ports" => Ok(json!({ "ports": [], "processes": [], "status": "complete" })),
         other => Err(method_not_found(other)),

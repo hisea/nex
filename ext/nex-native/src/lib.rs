@@ -310,6 +310,33 @@ impl Nex {
         disk_access::probe_dir().map(|p| p.to_string_lossy().into_owned())
     }
 
+    /// Teaches coding agents to use `rex` (see `nex_core::agents`): `action`
+    /// is `status`, `setup` or `remove`. Answers `{ installed, partly,
+    /// changed, error }`: `installed` when every agent has the skill and
+    /// its hook, `partly` when some do.
+    pub fn agent_integration(action: String) -> JsonValue {
+        use nex_core::agents;
+        let Some(home) = agents::user_home() else {
+            return serde_json::json!({ "installed": false, "partly": false, "changed": [], "error": "no home folder" });
+        };
+        let outcome = match action.as_str() {
+            "setup" => agents::setup(&home),
+            "remove" => agents::remove(&home),
+            _ => Ok(Vec::new()),
+        };
+        let status = agents::status(&home);
+        let (changed, error) = match outcome {
+            Ok(c) => (c, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        serde_json::json!({
+            "installed": status.iter().all(|s| s.installed()),
+            "partly": status.iter().any(|s| s.skill || s.hook == Some(true)),
+            "changed": changed,
+            "error": error,
+        })
+    }
+
     /// Where `nexd` was found, or null when the app runs its own server.
     pub fn server_binary() -> Option<String> {
         nex_core::client::find_server_binary().map(|p| p.to_string_lossy().into_owned())

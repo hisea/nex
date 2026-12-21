@@ -13,6 +13,7 @@
 //!   command line;
 //! - [`client`]: a connection to a server, and finding or starting one.
 
+pub mod agents;
 pub mod client;
 pub mod emu;
 pub mod layout;

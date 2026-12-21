@@ -14,6 +14,7 @@ import { cancelPromptIfLeft, runPluginAction, startPlugins } from "./src/state/p
 import { recordingShortcut, terminalHasKeyboard } from "./src/state/ui";
 import { startNotifications } from "./src/state/notify";
 import { startUpdates } from "./src/state/updates";
+import { startAgentIntegration } from "./src/state/agents";
 import { startDiskAccessCheck } from "./src/state/diskAccess";
 import { startAnalytics } from "./src/state/analytics";
 import { loadSettings, settings } from "./src/state/settings";
@@ -318,6 +319,7 @@ function App() {
   startShellSync();
   startUpdates();
   startDiskAccessCheck();
+  startAgentIntegration(settingsLoaded);
   startAppIcon();
   startAppMenu();
   startAnalytics(settingsLoaded);

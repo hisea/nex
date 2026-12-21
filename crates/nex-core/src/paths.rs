@@ -81,6 +81,51 @@ pub fn plugins_file() -> PathBuf {
     home().join("plugins.json")
 }
 
+/// The Rex control socket a local server listens on, so Nex's `rex`
+/// command (and Rex's own) can reach it from any pane. Only the user can
+/// connect to it.
+pub fn rex_socket() -> PathBuf {
+    home().join("rex.sock")
+}
+
+/// `unix://PATH` for a socket path, with characters a URL can't hold
+/// (spaces in `Application Support`) percent-encoded, as Rex writes
+/// `REX_SERVER`.
+pub fn unix_endpoint(path: &std::path::Path) -> String {
+    let mut out = String::from("unix://");
+    for b in path.to_string_lossy().bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The socket path of a `unix://` endpoint, percent-decoded.
+pub fn unix_endpoint_path(endpoint: &str) -> Option<PathBuf> {
+    let rest = endpoint.strip_prefix("unix://")?;
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(b) = u8::from_str_radix(&rest[i + 1..i + 3], 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
+}
+
 /// The folder that holds Nex's `rex` command. Panes and the programs
 /// plugins run get it first on their PATH; it is never added to the
 /// system's PATH, so a real Rex elsewhere is unaffected.

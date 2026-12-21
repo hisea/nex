@@ -42,6 +42,18 @@ irm https://huacnlee.github.io/nex/install.ps1 | iex
 - **主题**，内置兼容 Rex `SuperDesignTokens` 格式的主题与主题编辑器，也支持导入 Rex、Ghostty 与 iTerm2 主题。
 - **内置 Ghostty 的终端引擎。**
 
+## 让编码代理互相协作
+
+Nex 的每个窗格的 PATH 里都有一个 `rex` 命令，用法和 Rex 的一样，不用安装 Rex。一个窗格里的编码代理可以开出新窗格、在里面启动另一个代理、把任务发给它，再读回它的回答。
+
+```sh
+B=$(rex run --split right --focus=false -- claude)
+rex send --submit -b "$B" '审查这个仓库的 diff，列出你发现的 bug。'
+rex capture -b "$B" --trim
+```
+
+此外还有 `ls`、`whoami`、`block ls`、`send-key`、`wait` 和 `new`，`rex --help` 会列出全部命令。在“设置 ▸ 插件 ▸ Coding Agents”里可以安装 skill 和会话 hook，教 Claude Code、Codex、OpenCode 和 Pi 使用它；在终端里运行 `rex skill setup` 效果相同。这个命令通过 Nex 数据目录里的 `rex.sock` 连接 Nex 的服务端，只有你自己能打开这个 socket（macOS 和 Linux）。
+
 ## 快捷键
 
 | 操作 | macOS | Windows / Linux |
