@@ -78,6 +78,9 @@ pub fn run(words: &[String], server: Option<String>, json_flag: bool) -> Result<
         print!("{USAGE}");
         return Ok(0);
     }
+    if let Some(name) = empty_target(&args) {
+        return fail(format!("rex {command}: {name} is empty"), 2);
+    }
     let json = json_flag || args.has("--json");
     match command {
         "skill" => return skill(&args),
@@ -152,7 +155,7 @@ impl Args {
     /// all after `--`. Any other option is refused, so text that starts with
     /// `-` is never taken for one and dropped: it goes after `--`.
     fn parse_send(args: &[String]) -> Result<Args, Fail> {
-        const VALUE: &[&str] = &["-b", "--block", "-s", "--session", "-S", "--server"];
+        const VALUE: &[&str] = &["-b", "--block", "-s", "--session"];
         const FLAGS: &[&str] = &["--submit", "--json", "-h", "--help"];
         let mut out = Args::default();
         let mut i = 0;
@@ -806,6 +809,15 @@ fn wrap_command(command: &[String], env: &[String], shell: Option<&str>, interac
     out
 }
 
+/// A `-b` or `-s` given an empty value (`-b "$B"` with `B` unset), which
+/// must not fall back to this pane.
+fn empty_target(args: &Args) -> Option<&str> {
+    args.options
+        .iter()
+        .find(|(k, v)| matches!(k.as_str(), "-b" | "--block" | "-s" | "--session") && v.as_deref().is_some_and(str::is_empty))
+        .map(|(k, _)| k.as_str())
+}
+
 /// `rex send`'s text: its words, else what is piped in.
 fn send_text(args: &Args) -> Result<String, Fail> {
     let mut words = args.words.clone();
@@ -838,7 +850,14 @@ pub fn app_ask(words: &[String], my_block: Option<String>) -> Result<Option<AppA
         print!("{USAGE}");
         return Ok(None);
     }
+    if let Some(name) = empty_target(&args) {
+        return fail(format!("rex {command}: {name} is empty"), 2);
+    }
     let named = args.get(&["-b", "--block"]).map(str::to_owned);
+    // The app finds blocks only: a session can't choose one here.
+    if named.is_none() && args.get(&["-s", "--session"]).is_some() {
+        return fail(format!("rex {command} -s needs Nex's server to take Rex clients, which it doesn't here: name the block with -b"), 2);
+    }
     if command == "send" {
         if args.flag("--submit", false) {
             return fail("rex send --submit needs Nex's server to take Rex clients, which it doesn't here (NEX_REX_LISTEN)", 2);
@@ -1057,7 +1076,7 @@ mod tests {
         assert!(!z.flag("--submit", true));
         assert_eq!(z.words, vec!["hi"]);
         // Text that looks like an option is refused, never dropped.
-        for line in ["--submit -b c ---front matter", "--submit -b c -la foo", "--submit -b=c hello", "-b"] {
+        for line in ["--submit -b c ---front matter", "--submit -b c -la foo", "--submit -b=c hello", "-b", "-S unix:///x -b c hi"] {
             assert_eq!(t(line).err().map(|e| e.1), Some(2), "{line}");
         }
         let v = vec!["--submit".to_owned(), "-b".to_owned(), "c".to_owned(), "- item one".to_owned(), "two".to_owned()];
@@ -1078,6 +1097,11 @@ mod tests {
             _ => panic!("not a capture"),
         }
         assert_eq!(app_ask(&w("capture -b label --format html"), me.clone()).err().map(|e| e.1), Some(2));
+        assert_eq!(app_ask(&w("send -s work hi"), me.clone()).err().map(|e| e.1), Some(2));
+        assert_eq!(app_ask(&w("capture -s work"), me.clone()).err().map(|e| e.1), Some(2));
+        let empty = vec!["send".to_owned(), "-b".to_owned(), String::new(), "hi".to_owned()];
+        assert_eq!(app_ask(&empty, me.clone()).err().map(|e| e.1), Some(2));
+        assert_eq!(empty_target(&Args::parse_send(&empty[1..]).unwrap()), Some("-b"));
         match app_ask(&w("capture"), me).unwrap() {
             Some(AppAsk::Capture { block, .. }) => assert_eq!(block, "42"),
             _ => panic!("not a capture"),

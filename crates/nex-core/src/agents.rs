@@ -184,7 +184,9 @@ pub fn setup(home: &Path) -> Result<Vec<String>, String> {
     let mut errors = Vec::new();
     for p in places(home) {
         if !has_skill(&p.skill) {
-            if p.skill.exists() {
+            // `exists` is false for a link to nothing: left alone, as the
+            // settings files are.
+            if p.skill.exists() || std::fs::symlink_metadata(&p.skill).is_ok() {
                 errors.push(format!("{} exists and isn't this skill; left it alone", p.skill.display()));
             } else {
                 let dir = p.skill.parent().unwrap_or(home);
@@ -372,8 +374,13 @@ mod tests {
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         let link = home.join(".claude/settings.json");
         std::os::unix::fs::symlink(home.join("unmounted/settings.json"), &link).unwrap();
+        std::fs::create_dir_all(home.join(".agents/skills/rex")).unwrap();
+        let skill = home.join(".agents/skills/rex/SKILL.md");
+        std::os::unix::fs::symlink(home.join("unmounted/SKILL.md"), &skill).unwrap();
         let err = setup(&home).unwrap_err();
         assert!(err.contains("isn't there"), "{err}");
+        assert!(err.contains("SKILL.md exists"), "{err}");
+        assert!(std::fs::symlink_metadata(&skill).unwrap().file_type().is_symlink());
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert!(!home.join("unmounted").exists());
         let leftovers: Vec<_> = std::fs::read_dir(home.join(".claude")).unwrap().flatten().map(|e| e.file_name()).collect();
