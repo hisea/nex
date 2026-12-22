@@ -102,25 +102,46 @@ fn read_json(path: &Path) -> Result<Option<Json>, String> {
 
 /// Writes an agent's configuration file in place of the old one at once.
 /// A link (settings kept in a dotfiles repository) is followed, so the file
-/// it names changes and the link stays; the file keeps its permissions (a
-/// settings file with keys in it may be the user's alone).
+/// it names changes and the link stays; a link to nothing is left alone. The
+/// file keeps its permissions (a settings file with keys in it may be the
+/// user's alone), and the text is never readable by others on its way.
 fn write_json(path: &Path, value: &Json) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
     let target = match std::fs::canonicalize(path) {
         Ok(real) => real,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                let to = std::fs::read_link(path).map(|t| t.display().to_string()).unwrap_or_default();
+                return Err(format!("{} links to {to}, which isn't there; left it alone", path.display()));
+            }
+            path.to_path_buf()
+        }
         Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     };
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    }
-    let tmp = target.with_extension("json.nex-tmp");
-    let written = std::fs::write(&tmp, text).and_then(|()| match std::fs::metadata(&target) {
-        Ok(old) => std::fs::set_permissions(&tmp, old.permissions()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    });
-    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, &target)) {
+    let dir = target.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let old = match std::fs::metadata(&target) {
+        Ok(m) => Some(m.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.nex-{}-{}", std::process::id(), crate::server::random_token()));
+    let written = (|| {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        if let Some(p) = old {
+            std::fs::set_permissions(&tmp, p)?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("could not write {}: {e}", path.display()));
     }
@@ -341,6 +362,22 @@ mod tests {
         }
         let settings: Json = serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
         assert!(!has_hook(&settings));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_is_left_alone() {
+        let home = temp_home("dangling");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let link = home.join(".claude/settings.json");
+        std::os::unix::fs::symlink(home.join("unmounted/settings.json"), &link).unwrap();
+        let err = setup(&home).unwrap_err();
+        assert!(err.contains("isn't there"), "{err}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(!home.join("unmounted").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(home.join(".claude")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(leftovers.iter().all(|n| !n.to_string_lossy().contains(".nex-")), "{leftovers:?}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

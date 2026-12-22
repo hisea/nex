@@ -286,7 +286,7 @@ export const defaultSettings: Settings = {
   autoInstallUpdates: true,
   shareUsage: true,
   lastUpdateCheck: null,
-  revision: 8,
+  revision: 9,
 };
 
 const KEY = "nex.settings.v1";
@@ -356,7 +356,11 @@ export async function loadSettings(): Promise<void> {
       if ((stored.revision ?? 1) < 7 && stored.appIcon === "green-gray") delete stored.appIcon;
       // Before revision 8 it was Green Black by default, the same way.
       if ((stored.revision ?? 1) < 8 && stored.appIcon === "green-black") delete stored.appIcon;
-      stored.revision = 8;
+      // Before revision 9 nothing used the agent integration setting and it
+      // was on by default, saved with every other setting: a saved value is
+      // no one's choice, and turning it on in Nex now is.
+      if ((stored.revision ?? 1) < 9) delete stored.agentIntegration;
+      stored.revision = 9;
       settings.set(merge(defaultSettings, stored));
     }
   } catch {

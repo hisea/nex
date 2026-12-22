@@ -17,8 +17,8 @@ type Answer = { installed: boolean; partly: boolean; changed: string[]; error: s
 /** Whether every agent has the skill and its hook. */
 export const agentsInstalled = signal(false);
 
-function ask(action: "status" | "setup" | "remove"): Answer {
-  const answer = Nex.agentIntegration(action) as Answer;
+async function ask(action: "status" | "setup" | "remove"): Promise<Answer> {
+  const answer = (await Nex.agentIntegration(action)) as Answer;
   agentsInstalled.set(!!answer.installed);
   return answer;
 }
@@ -27,15 +27,15 @@ function ask(action: "status" | "setup" | "remove"): Answer {
  * setting keeps. */
 export function startAgentIntegration(settingsLoaded: Promise<void>) {
   if (demoMode) return;
-  ask("status");
-  void settingsLoaded.then(() => {
-    const now = ask("status");
-    if (settings().agentIntegration && now.partly && !now.installed) ask("setup");
+  void ask("status");
+  void settingsLoaded.then(async () => {
+    const now = await ask("status");
+    if (settings().agentIntegration && now.partly && !now.installed) await ask("setup");
   });
 }
 
-export function setAgentIntegration(on: boolean) {
-  const answer = ask(on ? "setup" : "remove");
+export async function setAgentIntegration(on: boolean) {
+  const answer = await ask(on ? "setup" : "remove");
   setSetting("agentIntegration", on);
   if (answer.error) {
     showToast({ kind: "error", title: on ? "Could not set up every agent" : "Could not remove everything", body: answer.error }, 8000);

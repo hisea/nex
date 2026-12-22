@@ -82,7 +82,9 @@ rex wait --for 10m 7 || echo timed out
 ```
 
 `wait` returns 3 when the block is unknown, and 1 when it closed without
-reporting a status.
+reporting a status. A block that ended is no longer in its session: wait for
+it by the ID `rex run` printed (or its number), not by its label, unless it
+was started with `--keep-open`.
 
 ## Work with other agents
 

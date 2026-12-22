@@ -238,6 +238,16 @@ struct Pane {
     keep_open: bool,
 }
 
+impl Pane {
+    /// Ends its program, if it still runs: one that ended (a pane kept open)
+    /// was reaped, and its process ID may be another program's by now.
+    fn stop(&mut self) {
+        if self.info.exited.is_none() {
+            let _ = self.killer.kill();
+        }
+    }
+}
+
 struct Session {
     id: SessionId,
     #[allow(dead_code)]
@@ -581,11 +591,7 @@ impl State {
             s.hidden.retain(|p| *p != pane);
         }
         if let Some(mut p) = self.panes.remove(&pane) {
-            // A program that ended (a pane kept open) was reaped: its
-            // process ID may be another program's by now.
-            if p.info.exited.is_none() {
-                let _ = p.killer.kill();
-            }
+            p.stop();
         }
         self.touch();
     }
@@ -635,7 +641,7 @@ impl State {
         self.last_tiled.remove(&removed.id);
         for f in &removed.floats {
             if let Some(mut p) = self.panes.remove(&f.pane) {
-                let _ = p.killer.kill();
+                p.stop();
             }
         }
         let s = &mut self.sessions[si];
@@ -644,7 +650,7 @@ impl State {
             let s = self.sessions.remove(si);
             for p in s.hidden {
                 if let Some(mut pane) = self.panes.remove(&p) {
-                    let _ = pane.killer.kill();
+                    pane.stop();
                 }
             }
         } else if s.active_tab == removed.id {
@@ -659,7 +665,7 @@ impl State {
         self.remove_tab(si, ti);
         for p in panes {
             if let Some(mut pane) = self.panes.remove(&p) {
-                let _ = pane.killer.kill();
+                pane.stop();
             }
         }
         Ok(())
@@ -671,7 +677,7 @@ impl State {
         for t in s.tabs {
             for p in t.panes().into_iter().chain(s.hidden.iter().copied()) {
                 if let Some(mut pane) = self.panes.remove(&p) {
-                    let _ = pane.killer.kill();
+                    pane.stop();
                 }
             }
         }
@@ -1101,7 +1107,7 @@ impl State {
                     }
                 }
                 if let Some(mut old) = self.panes.remove(&pane) {
-                    let _ = old.killer.kill();
+                    old.stop();
                 }
                 self.touch();
                 Reply::Pane(new)
@@ -1517,10 +1523,13 @@ fn pane_exited(state: &Arc<Mutex<State>>, pane: PaneId, code: i32) {
     st.remember_exit(pane, code);
     // A program that ends takes its pane with it, as in Rex, unless it was
     // started to stay open.
-    if let Some(p) = st.panes.get_mut(&pane)
-        && p.keep_open
-    {
+    // Ended either way: its process was reaped, and closing it must not
+    // signal the process ID it had.
+    let keep_open = st.panes.get_mut(&pane).is_some_and(|p| {
         p.info.exited = Some(code);
+        p.keep_open
+    });
+    if keep_open {
         st.touch();
     } else {
         st.close_pane(pane);
@@ -1557,7 +1566,7 @@ impl ServerHandle {
         let mut st = self.state.lock();
         st.stopping = true;
         for p in st.panes.values_mut() {
-            let _ = p.killer.kill();
+            p.stop();
         }
         st.panes.clear();
         st.sessions.clear();
@@ -1951,7 +1960,7 @@ pub fn start(mut config: ServerConfig) -> io::Result<ServerHandle> {
     })
 }
 
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     use rand::RngCore;
     let mut b = [0u8; 24];
     rand::rng().fill_bytes(&mut b);

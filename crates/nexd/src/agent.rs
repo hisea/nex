@@ -73,7 +73,7 @@ pub fn run(words: &[String], server: Option<String>, json_flag: bool) -> Result<
     };
     // `send`'s text is the rest of the line from its first word on, as
     // written (`rex send -b 7 ls -l`).
-    let args = if command == "send" { Args::parse_until_text(rest, VALUE_OPTIONS) } else { Args::parse(rest, VALUE_OPTIONS) };
+    let args = if command == "send" { Args::parse_send(rest)? } else { Args::parse(rest, VALUE_OPTIONS) };
     if args.has("-h") || args.has("--help") || matches!(command, "help" | "--help" | "-h") {
         print!("{USAGE}");
         return Ok(0);
@@ -147,33 +147,49 @@ impl Args {
         out
     }
 
-    /// As `parse`, but the first word ends the options: it and all after
-    /// it are words, whatever they look like.
-    fn parse_until_text(args: &[String], with_value: &[&str]) -> Args {
+    /// `rex send`'s line: its own options, then the text, which is the
+    /// rest from the first word on as written (`rex send -b 7 ls -l`), or
+    /// all after `--`. Any other option is refused, so text that starts with
+    /// `-` is never taken for one and dropped: it goes after `--`.
+    fn parse_send(args: &[String]) -> Result<Args, Fail> {
+        const VALUE: &[&str] = &["-b", "--block", "-s", "--session", "-S", "--server"];
+        const FLAGS: &[&str] = &["--submit", "--json", "-h", "--help"];
+        let mut out = Args::default();
         let mut i = 0;
         while i < args.len() {
-            let a = &args[i];
-            if a == "--" || !a.starts_with('-') || a == "-" {
+            let a = args[i].as_str();
+            if a == "--" {
+                out.command = args[i + 1..].to_vec();
                 break;
             }
-            if with_value.contains(&a.as_str()) {
-                i += 1;
+            if !a.starts_with('-') || a == "-" {
+                out.words = args[i..].to_vec();
+                break;
+            }
+            let (name, value) = match a.split_once('=') {
+                Some((k, v)) if k.starts_with("--") => (k, Some(v.to_owned())),
+                _ => (a, None),
+            };
+            if VALUE.contains(&name) {
+                let value = match value {
+                    Some(v) => Some(v),
+                    None => {
+                        i += 1;
+                        args.get(i).cloned()
+                    }
+                };
+                if value.is_none() {
+                    return fail(format!("rex send: {name} takes a value"), 2);
+                }
+                out.options.push((name.to_owned(), value));
+            } else if FLAGS.contains(&name) {
+                out.options.push((name.to_owned(), value));
+            } else {
+                return fail(format!("rex send: unknown option {a} (put text that starts with - after --)"), 2);
             }
             i += 1;
         }
-        let i = i.min(args.len());
-        let mut out = Args::parse(&args[..i], with_value);
-        match args.get(i).map(String::as_str) {
-            Some("--") => out.command = args[i + 1..].to_vec(),
-            Some(_) => out.words = args[i..].to_vec(),
-            None => {}
-        }
-        out
-    }
-
-    /// The first option that isn't one of `known`.
-    fn unknown(&self, known: &[&str]) -> Option<&str> {
-        self.options.iter().map(|(k, _)| k.as_str()).find(|k| !known.contains(k))
+        Ok(out)
     }
 
     fn has(&self, name: &str) -> bool {
@@ -519,25 +535,8 @@ impl Cx {
     }
 
     fn send(&mut self, args: &Args) -> Result<i32, Fail> {
-        // An option it doesn't know is refused, not dropped: text that
-        // starts with `-` goes after `--`.
-        if let Some(k) = args.unknown(&["-b", "--block", "-s", "--session", "--submit", "--json", "-S", "--server"]) {
-            return fail(format!("rex send: unknown option {k} (put text that starts with - after --)"), 2);
-        }
         let (sid, bid) = self.block(args.get(&["-b", "--block"]), args.get(&["-s", "--session"]))?;
-        let mut words = args.words.clone();
-        words.extend(args.command.iter().cloned());
-        let text = if words.is_empty() {
-            let stdin = std::io::stdin();
-            if stdin.is_terminal() {
-                return fail("rex send: give the text, or pipe it in", 2);
-            }
-            let mut buf = String::new();
-            stdin.lock().read_to_string(&mut buf).map_err(|e| (e.to_string(), 1))?;
-            buf
-        } else {
-            words.join(" ")
-        };
+        let text = send_text(args)?;
         if args.flag("--submit", false) {
             self.call(
                 "block.method",
@@ -807,6 +806,59 @@ fn wrap_command(command: &[String], env: &[String], shell: Option<&str>, interac
     out
 }
 
+/// `rex send`'s text: its words, else what is piped in.
+fn send_text(args: &Args) -> Result<String, Fail> {
+    let mut words = args.words.clone();
+    words.extend(args.command.iter().cloned());
+    if !words.is_empty() {
+        return Ok(words.join(" "));
+    }
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return fail("rex send: give the text, or pipe it in", 2);
+    }
+    let mut buf = String::new();
+    stdin.lock().read_to_string(&mut buf).map_err(|e| (e.to_string(), 1))?;
+    Ok(buf)
+}
+
+/// `send` or `capture` for the app, when the server has no Rex listener
+/// (Windows): read as the server's are, and refused where the app can't do
+/// what was asked.
+pub enum AppAsk {
+    Send { block: String, text: String },
+    Capture { block: String, trim: bool },
+}
+
+/// `words` from `send` or `capture` on; `None` for `--help` (printed).
+pub fn app_ask(words: &[String], my_block: Option<String>) -> Result<Option<AppAsk>, Fail> {
+    let (command, rest) = words.split_first().ok_or_else(|| ("no command".to_owned(), 2))?;
+    let args = if command == "send" { Args::parse_send(rest)? } else { Args::parse(rest, VALUE_OPTIONS) };
+    if args.has("-h") || args.has("--help") {
+        print!("{USAGE}");
+        return Ok(None);
+    }
+    let named = args.get(&["-b", "--block"]).map(str::to_owned);
+    if command == "send" {
+        if args.flag("--submit", false) {
+            return fail("rex send --submit needs Nex's server to take Rex clients, which it doesn't here (NEX_REX_LISTEN)", 2);
+        }
+        let block = named.or(my_block).ok_or_else(|| ("rex send: name a block with -b".to_owned(), 2))?;
+        return Ok(Some(AppAsk::Send { block, text: send_text(&args)? }));
+    }
+    if let Some(format) = args.get(&["--format"]).filter(|f| *f != "text") {
+        return fail(format!("rex capture --format {format} needs Nex's server to take Rex clients, which it doesn't here"), 2);
+    }
+    if args.has("--unwrap") {
+        return fail("Nex's rex capture has no --unwrap", 2);
+    }
+    let block = named
+        .or_else(|| args.words.first().cloned())
+        .or(my_block)
+        .ok_or_else(|| ("rex capture: name a block with -b".to_owned(), 2))?;
+    Ok(Some(AppAsk::Capture { block, trim: args.has("--trim") }))
+}
+
 /// The server's `ratio` for `--ratio PCT`, the new block's share: the
 /// server's is the first child's (`layout::split` gives the new block
 /// `ratio` before the anchor, `1 - ratio` after it).
@@ -992,17 +1044,44 @@ mod tests {
     fn send_text_is_the_rest_of_the_line() {
         let t = |line: &str| {
             let v: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
-            Args::parse_until_text(&v, VALUE_OPTIONS)
+            Args::parse_send(&v)
         };
-        let x = t("-b c ls -l --color");
+        let x = t("-b c ls -l --color").unwrap();
         assert_eq!(x.get(&["-b", "--block"]), Some("c"));
         assert_eq!(x.words, vec!["ls", "-l", "--color"]);
-        assert!(x.unknown(&["-b"]).is_none());
-        let y = t("--submit -b c -- ---front matter");
+        let y = t("--submit -b c -- ---front matter").unwrap();
         assert!(y.flag("--submit", false));
         assert_eq!(y.command, vec!["---front", "matter"]);
-        let z = t("--submit -b c ---front matter");
-        assert_eq!(z.unknown(&["-b", "--submit"]), Some("---front"));
+        let z = t("--block=c --submit=false hi").unwrap();
+        assert_eq!(z.get(&["-b", "--block"]), Some("c"));
+        assert!(!z.flag("--submit", true));
+        assert_eq!(z.words, vec!["hi"]);
+        // Text that looks like an option is refused, never dropped.
+        for line in ["--submit -b c ---front matter", "--submit -b c -la foo", "--submit -b=c hello", "-b"] {
+            assert_eq!(t(line).err().map(|e| e.1), Some(2), "{line}");
+        }
+        let v = vec!["--submit".to_owned(), "-b".to_owned(), "c".to_owned(), "- item one".to_owned(), "two".to_owned()];
+        assert!(Args::parse_send(&v).is_err());
+    }
+
+    #[test]
+    fn the_app_gets_only_what_it_can_do() {
+        let w = |line: &str| line.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let me = Some("42".to_owned());
+        match app_ask(&w("send -b 7 make test"), me.clone()).unwrap() {
+            Some(AppAsk::Send { block, text }) => assert_eq!((block.as_str(), text.as_str()), ("7", "make test")),
+            _ => panic!("not a send"),
+        }
+        assert_eq!(app_ask(&w("send --submit -b 7 make test"), me.clone()).err().map(|e| e.1), Some(2));
+        match app_ask(&w("capture -b label --trim"), me.clone()).unwrap() {
+            Some(AppAsk::Capture { block, trim }) => assert_eq!((block.as_str(), trim), ("label", true)),
+            _ => panic!("not a capture"),
+        }
+        assert_eq!(app_ask(&w("capture -b label --format html"), me.clone()).err().map(|e| e.1), Some(2));
+        match app_ask(&w("capture"), me).unwrap() {
+            Some(AppAsk::Capture { block, .. }) => assert_eq!(block, "42"),
+            _ => panic!("not a capture"),
+        }
     }
 
     #[test]
