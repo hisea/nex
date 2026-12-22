@@ -500,9 +500,14 @@ fn command(argv: &Json, opts: &Json) -> Result<Command, String> {
     };
     let mut cmd = Command::new(program);
     cmd.args(rest);
-    // Programs plugins run find Nex's `rex` first, as in a pane.
+    // Programs plugins run find Nex's `rex` first, as in a pane, and it
+    // talks to Nex: a Rex endpoint or block Nex was started with (from a Rex
+    // terminal) is not theirs. With none, `rex` finds Nex's own server.
     if let Some(dir) = serve::rex_dir() {
         cmd.env("PATH", nex_core::paths::path_with_first(dir));
+    }
+    for name in ["REX_SERVER", "REX_SESSION", "REX_BLOCK"] {
+        cmd.env_remove(name);
     }
     if let Some(cwd) = opts.get("cwd").and_then(Json::as_str) {
         cmd.current_dir(cwd);

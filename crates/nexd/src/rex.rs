@@ -60,6 +60,8 @@ pub enum Print {
     /// The value as JSON (nothing for null) with ids as text, as Rex
     /// answers (`"block_id": "7"`): programs written for Rex read them so.
     Api,
+    /// The value as it is, for text (`rex capture` through the app).
+    Text,
     /// `path: …` and whether init.lua exists.
     ConfigCheck,
     Nothing,
@@ -93,7 +95,10 @@ fn globals(args: &[String]) -> (Option<String>, bool, Vec<String>) {
 
 fn run(args: Vec<String>) -> Result<(), Fail> {
     let (server, json, words) = globals(&args);
-    if words.is_empty() || crate::agent::handles(&words) {
+    // `send` and `capture` go to the server, or to the app as before when
+    // the server has no Rex listener to reach (none by default on Windows).
+    let through_app = matches!(words.first().map(String::as_str), Some("send" | "capture")) && !crate::agent::has_endpoint(server.clone());
+    if !through_app && (words.is_empty() || crate::agent::handles(&words)) {
         let words = if words.is_empty() { vec!["help".to_owned()] } else { words };
         let code = crate::agent::run(&words, server, json)?;
         std::process::exit(code);
@@ -110,6 +115,13 @@ fn run(args: Vec<String>) -> Result<(), Fail> {
                 "{}",
                 serde_json::to_string_pretty(&ids_as_text(answer)).unwrap_or_default()
             );
+        }
+        Print::Text => {
+            let text = answer.as_str().unwrap_or_default();
+            print!("{text}");
+            if !text.is_empty() && !text.ends_with('\n') {
+                println!();
+            }
         }
         Print::ConfigCheck => {
             println!("path: {}", answer["path"].as_str().unwrap_or(""));
@@ -316,6 +328,30 @@ pub fn parse(
                 print: Print::Api,
             })
         }
+        // Through the app when the server has no Rex listener (Windows).
+        ["capture", more @ ..] => {
+            let mut target = block;
+            let mut trim = false;
+            let mut j = 0;
+            while j < more.len() {
+                if let Some(v) = option_value(more, &mut j, &["-b", "--block"]) {
+                    target = v;
+                } else if option_value(more, &mut j, &["-s", "--session"]).is_some() {
+                } else if more[j] == "--trim" {
+                    trim = true;
+                } else if !more[j].starts_with('-') {
+                    target = Some(more[j]);
+                }
+                j += 1;
+            }
+            let Some(target) = target else {
+                return usage("rex capture [-b BLOCK] (no REX_BLOCK here)");
+            };
+            Ok(Ask {
+                request: json!({ "host": "block_text", "params": { "block_id": block_json(Some(target)), "trim": trim } }),
+                print: Print::Text,
+            })
+        }
         ["api", "call", more @ ..] => {
             let mut scope = None;
             let mut method = None;
@@ -373,6 +409,32 @@ pub fn parse(
             };
             Ok(Ask {
                 request: json!({ "host": "focus_block", "params": { "block_id": block_json(Some(target)) } }),
+                print: Print::Nothing,
+            })
+        }
+        ["send", more @ ..] => {
+            let mut target = block;
+            let mut text: Vec<&str> = Vec::new();
+            let mut j = 0;
+            while j < more.len() {
+                if !text.is_empty() {
+                    text.push(more[j]);
+                } else if let Some(v) = option_value(more, &mut j, &["-b", "--block"]) {
+                    target = v;
+                } else if option_value(more, &mut j, &["-s", "--session"]).is_some() {
+                } else if more[j] == "--" {
+                    text.extend(more[j + 1..].iter().copied());
+                    break;
+                } else {
+                    text.push(more[j]);
+                }
+                j += 1;
+            }
+            let Some(target) = target else {
+                return usage("rex send -b BLOCK <TEXT>");
+            };
+            Ok(Ask {
+                request: json!({ "host": "send_text", "params": { "block_id": block_json(Some(target)), "text": text.join(" ") } }),
                 print: Print::Nothing,
             })
         }

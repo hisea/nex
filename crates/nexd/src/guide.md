@@ -59,7 +59,7 @@ rex capture -b tests --format=html
 
 ```sh
 rex send --submit -b 7 'make test'               # paste, then press Enter
-rex send --submit -b agent "$(cat prompt.txt)"   # submit a prompt to another agent
+rex send --submit -b agent -- "$(cat prompt.txt)"   # submit a prompt to another agent
 printf 'y\n' | rex send -b 7                      # from stdin, exactly as given
 rex send-key -b 7 ctrl+c
 rex send-key -b 7 escape
@@ -69,6 +69,9 @@ rex send-key -b 7 escape
   in between. It works in shells and in programs that take long input as a
   paste, such as coding agents. One trailing newline is dropped first.
 - Without `--submit`, `send` enters the text exactly and presses nothing.
+- The text is everything from the first word on (`rex send -b 7 ls -l`).
+  Put `--` before text that may start with `-`, such as a prompt read from
+  a file; an option `send` doesn't know is refused, not dropped.
 - Don't send input to your own pane (`REX_BLOCK`), where you are running.
 
 ## Wait for a program
@@ -88,7 +91,7 @@ Start another agent beside you, give it a task, and read its answer:
 ```sh
 B=$(rex run --split right --focus=false --label reviewer -c "$PWD" -- claude)
 sleep 5                                    # let it start
-rex send --submit -b "$B" 'Review the diff in this repo and list the bugs you find.'
+rex send --submit -b "$B" -- 'Review the diff in this repo and list the bugs you find.'
 # … later
 rex capture -b "$B" --trim | tail -n 60
 ```

@@ -247,7 +247,7 @@ export const defaultSettings: Settings = {
   showRecentPaths: true,
   preferGeneratedTitles: true,
   startupCommand: "",
-  agentIntegration: true,
+  agentIntegration: false,
   agentNamesSessions: true,
   toastPosition: "bottomRight",
   activityInTabs: true,

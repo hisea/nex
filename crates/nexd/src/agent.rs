@@ -71,7 +71,9 @@ pub fn run(words: &[String], server: Option<String>, json_flag: bool) -> Result<
         [first, ..] => (first, &words[1..]),
         [] => return fail("no command", 2),
     };
-    let args = Args::parse(rest, VALUE_OPTIONS);
+    // `send`'s text is the rest of the line from its first word on, as
+    // written (`rex send -b 7 ls -l`).
+    let args = if command == "send" { Args::parse_until_text(rest, VALUE_OPTIONS) } else { Args::parse(rest, VALUE_OPTIONS) };
     if args.has("-h") || args.has("--help") || matches!(command, "help" | "--help" | "-h") {
         print!("{USAGE}");
         return Ok(0);
@@ -145,6 +147,35 @@ impl Args {
         out
     }
 
+    /// As `parse`, but the first word ends the options: it and all after
+    /// it are words, whatever they look like.
+    fn parse_until_text(args: &[String], with_value: &[&str]) -> Args {
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            if a == "--" || !a.starts_with('-') || a == "-" {
+                break;
+            }
+            if with_value.contains(&a.as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        let i = i.min(args.len());
+        let mut out = Args::parse(&args[..i], with_value);
+        match args.get(i).map(String::as_str) {
+            Some("--") => out.command = args[i + 1..].to_vec(),
+            Some(_) => out.words = args[i..].to_vec(),
+            None => {}
+        }
+        out
+    }
+
+    /// The first option that isn't one of `known`.
+    fn unknown(&self, known: &[&str]) -> Option<&str> {
+        self.options.iter().map(|(k, _)| k.as_str()).find(|k| !known.contains(k))
+    }
+
     fn has(&self, name: &str) -> bool {
         self.options.iter().any(|(k, _)| k == name)
     }
@@ -199,6 +230,12 @@ fn endpoint(server: Option<String>) -> Result<String, Fail> {
     nex_core::paths::read_endpoint()
         .and_then(|ep| ep.rex_listeners.into_iter().next())
         .ok_or_else(|| ("Nex's server is not running, or it predates rex for agents (restart Nex)".to_owned(), 1))
+}
+
+/// Whether there is a server endpoint to talk to (`-S`, `REX_SERVER` or a
+/// Rex listener of the local server).
+pub fn has_endpoint(server: Option<String>) -> bool {
+    endpoint(server).is_ok()
 }
 
 struct Cx {
@@ -459,8 +496,7 @@ impl Cx {
                 if !(pct > 0.0 && pct < 100.0) {
                     return fail("rex run: --ratio is between 1 and 99", 2);
                 }
-                // Rex's `ratio` is what the anchor keeps.
-                payload["ratio"] = json!(1.0 - pct / 100.0);
+                payload["ratio"] = json!(split_ratio(pct, before));
             }
             self.call("session.new_split", payload)?
         } else {
@@ -483,6 +519,11 @@ impl Cx {
     }
 
     fn send(&mut self, args: &Args) -> Result<i32, Fail> {
+        // An option it doesn't know is refused, not dropped: text that
+        // starts with `-` goes after `--`.
+        if let Some(k) = args.unknown(&["-b", "--block", "-s", "--session", "--submit", "--json", "-S", "--server"]) {
+            return fail(format!("rex send: unknown option {k} (put text that starts with - after --)"), 2);
+        }
         let (sid, bid) = self.block(args.get(&["-b", "--block"]), args.get(&["-s", "--session"]))?;
         let mut words = args.words.clone();
         words.extend(args.command.iter().cloned());
@@ -551,6 +592,13 @@ impl Cx {
             None => None,
         };
         let session = args.get(&["-s", "--session"]);
+        // A block that ended is in no session any more, but the server keeps
+        // how it ended: ask it by ID.
+        if let Some(id) = full_id("block", target)
+            && self.status(&id)?["state"] != "unknown"
+        {
+            return self.wait_block(&id, limit, args.has("--json") || self.json);
+        }
         match self.block(Some(target), session) {
             Ok((_, bid)) => self.wait_block(&bid, limit, args.has("--json") || self.json),
             Err((_, 3)) => match self.find_session(target)? {
@@ -759,6 +807,14 @@ fn wrap_command(command: &[String], env: &[String], shell: Option<&str>, interac
     out
 }
 
+/// The server's `ratio` for `--ratio PCT`, the new block's share: the
+/// server's is the first child's (`layout::split` gives the new block
+/// `ratio` before the anchor, `1 - ratio` after it).
+fn split_ratio(pct: f64, before: bool) -> f64 {
+    let share = pct / 100.0;
+    if before { share } else { 1.0 - share }
+}
+
 /// One key for `block.method input`: a named key, a control key, or text.
 fn key_part(key: &str) -> Result<Json, Fail> {
     let lower = key.to_ascii_lowercase();
@@ -782,10 +838,10 @@ fn key_part(key: &str) -> Result<Json, Fail> {
     if lower == "shift+tab" {
         return Ok(json!({ "text": "\u{1b}[Z" }));
     }
-    if let Some(rest) = lower.strip_prefix("alt+").or_else(|| lower.strip_prefix("option+"))
-        && rest.chars().count() == 1
+    if let Some(n) = ["alt+", "option+"].iter().find(|p| lower.starts_with(**p)).map(|p| p.len())
+        && key[n..].chars().count() == 1
     {
-        return Ok(json!({ "text": format!("\u{1b}{rest}") }));
+        return Ok(json!({ "text": format!("\u{1b}{}", &key[n..]) }));
     }
     if let Some(rest) = key.strip_prefix("shift+").or_else(|| key.strip_prefix("Shift+"))
         && rest.chars().count() == 1
@@ -793,7 +849,7 @@ fn key_part(key: &str) -> Result<Json, Fail> {
         return Ok(json!({ "text": rest.to_uppercase() }));
     }
     if key.chars().count() == 1 {
-        return Ok(json!({ "text": lower }));
+        return Ok(json!({ "text": key }));
     }
     fail(format!("rex send-key: Nex doesn't know the key {key}; use rex send for text"), 2)
 }
@@ -933,6 +989,23 @@ mod tests {
     }
 
     #[test]
+    fn send_text_is_the_rest_of_the_line() {
+        let t = |line: &str| {
+            let v: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            Args::parse_until_text(&v, VALUE_OPTIONS)
+        };
+        let x = t("-b c ls -l --color");
+        assert_eq!(x.get(&["-b", "--block"]), Some("c"));
+        assert_eq!(x.words, vec!["ls", "-l", "--color"]);
+        assert!(x.unknown(&["-b"]).is_none());
+        let y = t("--submit -b c -- ---front matter");
+        assert!(y.flag("--submit", false));
+        assert_eq!(y.command, vec!["---front", "matter"]);
+        let z = t("--submit -b c ---front matter");
+        assert_eq!(z.unknown(&["-b", "--submit"]), Some("---front"));
+    }
+
+    #[test]
     fn ids_numbers_and_short_forms() {
         assert_eq!(full_id("block", "7").as_deref(), Some("block:00000000-0000-4000-8000-000000000007"));
         assert_eq!(full_id("block", "26").as_deref(), Some("block:00000000-0000-4000-8000-00000000001a"));
@@ -955,8 +1028,13 @@ mod tests {
         assert_eq!(key_part("Enter").unwrap(), json!({ "key": "enter" }));
         assert_eq!(key_part("ctrl+c").unwrap(), json!({ "key": "ctrl+c" }));
         assert_eq!(key_part("y").unwrap(), json!({ "text": "y" }));
+        assert_eq!(key_part("G").unwrap(), json!({ "text": "G" }));
+        assert_eq!(key_part("alt+B").unwrap(), json!({ "text": "\u{1b}B" }));
+        assert_eq!(key_part("ESC").unwrap(), json!({ "key": "esc" }));
         assert_eq!(key_part("shift+tab").unwrap(), json!({ "text": "\u{1b}[Z" }));
         assert!(key_part("f13").is_err());
+        assert!((split_ratio(30.0, false) - 0.7).abs() < 1e-9); // right, below: the anchor first
+        assert!((split_ratio(30.0, true) - 0.3).abs() < 1e-9); // left, above: the new block first
         assert_eq!(parse_duration("10m"), Some(Duration::from_secs(600)));
         assert_eq!(parse_duration("1.5s"), Some(Duration::from_millis(1500)));
         assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));

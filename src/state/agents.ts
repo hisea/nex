@@ -2,8 +2,9 @@
 // rex skill and session hooks that teach Claude Code, Codex, OpenCode and Pi
 // to use Nex's `rex` command. The switch shows what is installed on disk;
 // turning it on installs, off removes. Nothing is written until someone turns
-// it on: at launch an existing install only gets what it lacks (an agent
-// installed since, say).
+// it on in Nex (`agentIntegration`, off by default): after that, at launch an
+// install only gets what it lacks (an agent installed since, say). One Rex
+// made alone is left as it is.
 
 import { signal } from "nsh";
 import { Nex } from "nex-native";

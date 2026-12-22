@@ -581,7 +581,11 @@ impl State {
             s.hidden.retain(|p| *p != pane);
         }
         if let Some(mut p) = self.panes.remove(&pane) {
-            let _ = p.killer.kill();
+            // A program that ended (a pane kept open) was reaped: its
+            // process ID may be another program's by now.
+            if p.info.exited.is_none() {
+                let _ = p.killer.kill();
+            }
         }
         self.touch();
     }
@@ -1816,7 +1820,8 @@ pub fn start(mut config: ServerConfig) -> io::Result<ServerHandle> {
         config.rex_listen.push(format!("unix://{}", path.display()));
         default_socket = Some(path);
     }
-    config.rex_listen.retain(|l| l != "none");
+    // The words that turn the listener off are no addresses to listen on.
+    config.rex_listen.retain(|l| !matches!(l.as_str(), "none" | "off" | "0"));
     let mut rex_listen = config.rex_listen.clone();
     let rex_allow_anonymous = config.rex_allow_anonymous;
     let listener = TcpListener::bind(&config.listen)?;

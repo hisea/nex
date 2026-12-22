@@ -764,6 +764,8 @@ fn paste_marks_only_programs_that_ask() {
     assert_eq!(paste_bytes("a\nb", true, true), b"\x1b[200~a\rb\x1b[201~\r".to_vec());
     // A paste mark in the text can't end the paste early.
     assert_eq!(paste_bytes("x\x1b[201~y", true, false), b"\x1b[200~xy\x1b[201~".to_vec());
+    // A mark split around another is taken out too, not joined into one.
+    assert_eq!(paste_bytes("x\x1b[20\x1b[201~1~\ry", true, false), b"\x1b[200~x\ry\x1b[201~".to_vec());
 }
 
 /// `rex send --submit`, `rex run --keep-open` and `rex wait`: a paste goes

@@ -100,20 +100,39 @@ fn read_json(path: &Path) -> Result<Option<Json>, String> {
     }
 }
 
+/// Writes an agent's configuration file in place of the old one at once.
+/// A link (settings kept in a dotfiles repository) is followed, so the file
+/// it names changes and the link stays; the file keeps its permissions (a
+/// settings file with keys in it may be the user's alone).
 fn write_json(path: &Path, value: &Json) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
-    if let Some(dir) = path.parent() {
+    let target = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
-    let tmp = path.with_extension("json.nex-tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("could not write {}: {e}", path.display()))
+    let tmp = target.with_extension("json.nex-tmp");
+    let written = std::fs::write(&tmp, text).and_then(|()| match std::fs::metadata(&target) {
+        Ok(old) => std::fs::set_permissions(&tmp, old.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    });
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, &target)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not write {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn is_our_hook(hook: &Json) -> bool {
+    hook["command"].as_str().is_some_and(|c| c.contains(HOOK_MARK))
 }
 
 fn is_ours(entry: &Json) -> bool {
-    entry["hooks"]
-        .as_array()
-        .is_some_and(|hooks| hooks.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(HOOK_MARK))))
+    entry["hooks"].as_array().is_some_and(|hooks| hooks.iter().any(is_our_hook))
 }
 
 fn has_hook(settings: &Json) -> bool {
@@ -215,8 +234,15 @@ pub fn remove(home: &Path) -> Result<Vec<String>, String> {
         if let Some((file, _)) = &p.hook {
             match read_json(file) {
                 Ok(Some(mut settings)) if has_hook(&settings) => {
+                    // Only our hooks: an entry may hold the user's beside
+                    // ours, and goes only when nothing is left in it.
                     if let Some(start) = settings["hooks"]["SessionStart"].as_array_mut() {
-                        start.retain(|e| !is_ours(e));
+                        for entry in start.iter_mut() {
+                            if let Some(hooks) = entry["hooks"].as_array_mut() {
+                                hooks.retain(|h| !is_our_hook(h));
+                            }
+                        }
+                        start.retain(|e| e["hooks"].as_array().is_none_or(|h| !h.is_empty()));
                     }
                     match write_json(file, &settings) {
                         Ok(()) => changed.push(format!("removed the session hook from {}", file.display())),
@@ -272,6 +298,49 @@ mod tests {
         assert!(!has_hook(&settings));
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["command"], "x");
         assert!(!home.join(".claude/skills/rex").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remove_keeps_the_users_hooks_beside_ours() {
+        let home = temp_home("mixed");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let ours = hook_command("claude");
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            format!(r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"type":"command","command":"mine.sh"}},{{"type":"command","command":"{ours}"}}]}},{{"hooks":[{{"type":"command","command":"{ours}"}}]}}]}}}}"#, ours = ours.replace('\'', "'")),
+        )
+        .unwrap();
+        remove(&home).unwrap();
+        let settings: Json = serde_json::from_str(&std::fs::read_to_string(home.join(".claude/settings.json")).unwrap()).unwrap();
+        let start = settings["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(start[0]["hooks"][0]["command"], "mine.sh");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_private_settings_file_stays_linked_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("link");
+        std::fs::create_dir_all(home.join("dotfiles")).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let real = home.join("dotfiles/claude-settings.json");
+        std::fs::write(&real, r#"{"env":{"KEY":"secret"}}"#).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = home.join(".claude/settings.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for step in [setup, remove] {
+            step(&home).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+            let settings: Json = serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+            assert_eq!(settings["env"]["KEY"], "secret");
+        }
+        let settings: Json = serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert!(!has_hook(&settings));
         let _ = std::fs::remove_dir_all(&home);
     }
 

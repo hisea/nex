@@ -1957,7 +1957,13 @@ fn paste_bytes(text: &str, bracketed: bool, submit: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 16);
     if bracketed && !body.is_empty() {
         out.extend_from_slice(b"\x1b[200~");
-        out.extend_from_slice(body.replace("\x1b[200~", "").replace("\x1b[201~", "").as_bytes());
+        // Until none is left: taking one out can join the text around it
+        // into another (`ESC[20` + mark + `1~`).
+        let mut inner = body;
+        while inner.contains("\x1b[200~") || inner.contains("\x1b[201~") {
+            inner = inner.replace("\x1b[200~", "").replace("\x1b[201~", "");
+        }
+        out.extend_from_slice(inner.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
     } else {
         out.extend_from_slice(body.as_bytes());
